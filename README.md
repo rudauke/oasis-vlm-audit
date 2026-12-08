@@ -64,7 +64,9 @@ uv run python collect.py \
   --resume
 ```
 
-For OpenRouter, run the same steps with `--provider openrouter --model <YOUR_OPENROUTER_MODEL_ID> --out runs/pilot50_openrouter.jsonl`.
+For OpenRouter, run the same steps with `--provider openrouter --model <YOUR_OPENROUTER_MODEL_ID> --out runs/pilot50_openrouter.jsonl`. You can pin a single upstream provider with `--openrouter-provider <PROVIDER_SLUG>` (sets `allow_fallbacks: false` and `require_parameters: true`).
+
+For Google `gemini-3.5*` / `gemini-4*` models (or whenever `--temp none --top-p none` is passed), `collect.py` automatically omits `temperature` and `top_p` and logs `sampling_mode: "server_default"`.
 
 To run temporal-drift replications on separate calendar days, use `--only-replications 1,2,3` on Day 1 and `--only-replications 4` on Day 2.
 

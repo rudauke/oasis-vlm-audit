@@ -34,8 +34,11 @@ METADATA_COLUMNS = [
     "replication_idx",
     "presentation_order_idx",
     "random_seed",
+    "sampling_mode",
     "temperature",
     "top_p",
+    "openrouter_provider_requested",
+    "openrouter_provider_returned",
     "image_id",
     "filename",
     "stratum",
@@ -78,19 +81,20 @@ def load_run_records(runs_dir: Path) -> list[dict[str, Any]]:
 
 
 def summarize_records(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Aggregate summary metrics grouped by (provider, model_id, condition, researcher_name)."""
-    groups: dict[tuple[str, str, str, str], list[dict[str, Any]]] = defaultdict(list)
+    """Aggregate summary metrics grouped by (provider, model_id, or_provider, condition, researcher_name)."""
+    groups: dict[tuple[str, str, str, str, str], list[dict[str, Any]]] = defaultdict(list)
     for rec in records:
         key = (
             str(rec.get("provider", "")),
             str(rec.get("model_id", "")),
+            str(rec.get("openrouter_provider_returned") or ""),
             str(rec.get("condition", "")),
             str(rec.get("researcher_name", "")),
         )
         groups[key].append(rec)
 
     summaries: list[dict[str, Any]] = []
-    for (provider, model_id, condition, researcher), items in sorted(groups.items()):
+    for (provider, model_id, or_provider, condition, researcher), items in sorted(groups.items()):
         total = len(items)
         ok_items = [r for r in items if r.get("status") == "ok"]
         schema_err = sum(1 for r in items if r.get("status") == "schema_error")
@@ -129,6 +133,7 @@ def summarize_records(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
             {
                 "provider": provider,
                 "model_id": model_id,
+                "openrouter_provider_returned": or_provider or None,
                 "condition": condition,
                 "researcher_name": researcher,
                 "total": total,
@@ -156,9 +161,11 @@ def format_summary_table(summaries: list[dict[str, Any]]) -> str:
     if not summaries:
         return "No JSONL records found."
 
+    show_or_provider = any(s.get("openrouter_provider_returned") for s in summaries)
     headers = [
         "provider",
         "model_id",
+        *(["or_provider"] if show_or_provider else []),
         "cond",
         "researcher",
         "total",
@@ -177,10 +184,14 @@ def format_summary_table(summaries: list[dict[str, Any]]) -> str:
     for s in summaries:
         val_range = f"{s['val_min']}..{s['val_max']}" if s["val_min"] is not None else "-"
         aro_range = f"{s['aro_min']}..{s['aro_max']}" if s["aro_min"] is not None else "-"
-        rows.append(
+        row = [
+            s["provider"],
+            s["model_id"],
+        ]
+        if show_or_provider:
+            row.append(s.get("openrouter_provider_returned") or "-")
+        row.extend(
             [
-                s["provider"],
-                s["model_id"],
                 s["condition"],
                 s["researcher_name"],
                 str(s["total"]),
@@ -196,6 +207,7 @@ def format_summary_table(summaries: list[dict[str, Any]]) -> str:
                 f"{s['mean_latency_ms']:.1f}",
             ]
         )
+        rows.append(row)
 
     widths = [
         max(len(h), *(len(r[i]) for r in rows))

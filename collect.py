@@ -172,8 +172,21 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         required=True,
         help="Path to append-only .jsonl output file.",
     )
-    parser.add_argument("--temp", type=float, default=0.3, help="Sampling temperature (default: 0.3).")
-    parser.add_argument("--top-p", type=float, default=0.95, help="Top-p nucleus sampling (default: 0.95).")
+    parser.add_argument(
+        "--temp",
+        default="0.3",
+        help="Sampling temperature (float, or 'none'/'default' to omit; default: 0.3).",
+    )
+    parser.add_argument(
+        "--top-p",
+        default="0.95",
+        help="Top-p nucleus sampling (float, or 'none'/'default' to omit; default: 0.95).",
+    )
+    parser.add_argument(
+        "--openrouter-provider",
+        default=None,
+        help="Optional comma-separated OpenRouter provider slugs to pin (e.g., 'alibaba').",
+    )
     parser.add_argument("--seed", type=int, default=42, help="Random seed for order shuffling (default: 42).")
     parser.add_argument(
         "--limit",
@@ -200,6 +213,62 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
+def _parse_optional_float(raw: str | float | None) -> float | None:
+    if raw is None:
+        return None
+    if isinstance(raw, (int, float)):
+        return float(raw)
+    cleaned = raw.strip().lower()
+    if cleaned in {"none", "default"}:
+        return None
+    return float(raw)
+
+
+def _parse_provider_list(raw: str | None) -> list[str] | None:
+    if not raw:
+        return None
+    items = [item.strip() for item in raw.split(",") if item.strip()]
+    return items or None
+
+
+def uses_google_server_default_sampling(provider: str, model_id: str) -> bool:
+    """Return True for Gemini 3.5+ / 4 models that ignore custom temperature/top_p."""
+    normalized = model_id.strip().lower().removeprefix("models/")
+    return provider == "google" and normalized.startswith(("gemini-3.5", "gemini-4"))
+
+
+def resolve_sampling_params(
+    provider: str,
+    model_id: str,
+    raw_temp: str | float | None,
+    raw_top_p: str | float | None,
+) -> tuple[float | None, float | None, str, str | None]:
+    """Resolve effective (temperature, top_p, sampling_mode, notice)."""
+    if uses_google_server_default_sampling(provider, model_id):
+        notice = (
+            f"Notice: {model_id} uses fixed server-default sampling; "
+            "omitting temperature and top_p (logging temperature=null, top_p=null, "
+            "sampling_mode='server_default')."
+        )
+        return None, None, "server_default", notice
+
+    temp = _parse_optional_float(raw_temp)
+    top_p = _parse_optional_float(raw_top_p)
+    if temp is None and top_p is None:
+        notice = (
+            "Notice: --temp and --top-p set to none/default; "
+            "omitting temperature and top_p (logging temperature=null, top_p=null, "
+            "sampling_mode='server_default')."
+        )
+        return None, None, "server_default", notice
+    if temp is None or top_p is None:
+        return temp, top_p, "server_default", (
+            "Notice: partial server-default sampling "
+            f"(temperature={temp}, top_p={top_p}, sampling_mode='server_default')."
+        )
+    return temp, top_p, "custom", None
+
+
 def run_collection(
     args: argparse.Namespace,
     client_fn: Callable[..., dict[str, Any]] | None = None,
@@ -208,6 +277,19 @@ def run_collection(
     conditions = _parse_conditions(args.conditions)
     replication_indices = _parse_replications(args.replications, args.only_replications)
     manifest_rows = load_manifest(args.manifest, limit=args.limit)
+    effective_temp, effective_top_p, sampling_mode, sampling_notice = resolve_sampling_params(
+        args.provider,
+        args.model,
+        args.temp,
+        args.top_p,
+    )
+    openrouter_provider_order = _parse_provider_list(getattr(args, "openrouter_provider", None))
+    openrouter_provider_requested = (
+        ",".join(openrouter_provider_order) if openrouter_provider_order else None
+    )
+
+    if sampling_notice:
+        print(sampling_notice)
 
     prompt_hashes = {
         cond: get_prompt_hash(SYSTEM_PROMPT, CONDITION_PROMPTS[cond]) for cond in conditions
@@ -237,7 +319,12 @@ def run_collection(
         print(f"Images dir:      {args.images_dir}")
         print(f"Conditions:      {','.join(conditions)}")
         print(f"Replications:    {replication_indices}")
-        print(f"Params:          temp={args.temp}, top_p={args.top_p}, seed={args.seed}, sleep={args.sleep}s")
+        print(
+            f"Params:          sampling_mode={sampling_mode}, temp={effective_temp}, "
+            f"top_p={effective_top_p}, seed={args.seed}, sleep={args.sleep}s"
+        )
+        if args.provider == "openrouter":
+            print(f"OpenRouter pin:  {openrouter_provider_requested or 'auto (require_parameters=True)'}")
         print(f"Output JSONL:    {args.out} (resume={args.resume})")
         print(f"Total planned:   {len(all_tasks)}")
         print(f"Already ok skip: {skipped_count}")
@@ -275,15 +362,19 @@ def run_collection(
             schema_cls = CONDITION_SCHEMAS[condition]
             user_prompt = CONDITION_PROMPTS[condition]
 
-            result = caller(
-                model_id=args.model,
-                system_prompt=SYSTEM_PROMPT,
-                user_prompt=user_prompt,
-                image_path=image_path,
-                schema_cls=schema_cls,
-                temperature=args.temp,
-                top_p=args.top_p,
-            )
+            call_kwargs: dict[str, Any] = {
+                "model_id": args.model,
+                "system_prompt": SYSTEM_PROMPT,
+                "user_prompt": user_prompt,
+                "image_path": image_path,
+                "schema_cls": schema_cls,
+                "temperature": effective_temp,
+                "top_p": effective_top_p,
+            }
+            if args.provider == "openrouter":
+                call_kwargs["provider_order"] = openrouter_provider_order
+
+            result = caller(**call_kwargs)
 
             status = result["status"]
             error_message = result.get("error_message")
@@ -316,8 +407,11 @@ def run_collection(
                 "replication_idx": task["replication_idx"],
                 "presentation_order_idx": task["presentation_order_idx"],
                 "random_seed": args.seed,
-                "temperature": args.temp,
-                "top_p": args.top_p,
+                "sampling_mode": sampling_mode,
+                "temperature": effective_temp,
+                "top_p": effective_top_p,
+                "openrouter_provider_requested": openrouter_provider_requested,
+                "openrouter_provider_returned": result.get("openrouter_provider_returned"),
                 "image_id": row["image_id"],
                 "filename": row["filename"],
                 "stratum": row["stratum"],

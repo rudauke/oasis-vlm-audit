@@ -720,3 +720,308 @@ def test_collect_dry_run_limit_resume_and_inspect(
     assert "schema_error" in statuses
     assert "api_refusal" in statuses
     assert statuses.count("ok") == 12
+    assert all(r["sampling_mode"] == "custom" for r in exported_rows)
+
+
+def test_google_response_json_schema_and_omits_temp_when_none(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    img_path = tmp_path / "sample.jpg"
+    _write_dummy_jpeg(img_path)
+
+    captured_configs: list[object] = []
+
+    def fake_generate_content(**kwargs):
+        captured_configs.append(kwargs["config"])
+        return SimpleNamespace(
+            model_version="gemini-3.5-flash-lite",
+            usage_metadata=SimpleNamespace(prompt_token_count=15, candidates_token_count=25),
+            prompt_feedback=None,
+            candidates=[SimpleNamespace(finish_reason="STOP")],
+            text=json.dumps(
+                {
+                    "visual_cue": "A calm lake.",
+                    "valence": 7,
+                    "valence_insufficient": False,
+                    "arousal": 3,
+                    "arousal_insufficient": False,
+                }
+            ),
+        )
+
+    monkeypatch.setattr(
+        clients.genai,
+        "Client",
+        lambda **kwargs: SimpleNamespace(
+            models=SimpleNamespace(generate_content=fake_generate_content)
+        ),
+    )
+
+    res = clients.call_google(
+        model_id="gemini-3.5-flash-lite",
+        system_prompt=prompts.SYSTEM_PROMPT,
+        user_prompt=prompts.W0_USER_PROMPT,
+        image_path=img_path,
+        schema_cls=prompts.W0Output,
+        temperature=None,
+        top_p=None,
+        api_key="test-key",
+    )
+    assert res["status"] == "ok"
+    assert len(captured_configs) == 1
+    cfg = captured_configs[0]
+    assert cfg.response_schema is None
+    assert cfg.response_mime_type == "application/json"
+    assert cfg.response_json_schema["additionalProperties"] is False
+    assert cfg.response_json_schema["required"] == list(prompts.W0Output.model_fields.keys())
+    assert cfg.temperature is None
+    assert cfg.top_p is None
+
+
+def test_openrouter_provider_pinning_and_provenance(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    img_path = tmp_path / "sample.jpg"
+    _write_dummy_jpeg(img_path)
+
+    calls: list[dict] = []
+
+    def make_ok_response(provider_attr=None, model_extra=None):
+        return SimpleNamespace(
+            model="qwen/qwen-vl-mock",
+            provider=provider_attr,
+            model_extra=model_extra,
+            usage=SimpleNamespace(prompt_tokens=11, completion_tokens=22),
+            choices=[
+                SimpleNamespace(
+                    finish_reason="stop",
+                    message=SimpleNamespace(
+                        content=json.dumps(
+                            {
+                                "visual_cue": "Mountain ridge.",
+                                "valence": 6,
+                                "valence_insufficient": False,
+                                "arousal": 4,
+                                "arousal_insufficient": False,
+                            }
+                        ),
+                        refusal=None,
+                    ),
+                )
+            ],
+        )
+
+    responses = [
+        make_ok_response(provider_attr="deepinfra"),
+        make_ok_response(provider_attr=None, model_extra={"provider": "alibaba"}),
+    ]
+
+    def fake_create(**kwargs):
+        calls.append(kwargs)
+        return responses.pop(0)
+
+    monkeypatch.setattr(
+        clients.openai,
+        "OpenAI",
+        lambda **kwargs: SimpleNamespace(
+            chat=SimpleNamespace(completions=SimpleNamespace(create=fake_create))
+        ),
+    )
+
+    res_auto = clients.call_openrouter(
+        model_id="qwen/qwen-vl-mock",
+        system_prompt=prompts.SYSTEM_PROMPT,
+        user_prompt=prompts.W0_USER_PROMPT,
+        image_path=img_path,
+        schema_cls=prompts.W0Output,
+        temperature=0.3,
+        top_p=0.95,
+        provider_order=None,
+        api_key="test-key",
+    )
+    assert res_auto["status"] == "ok"
+    assert res_auto["openrouter_provider_returned"] == "deepinfra"
+    assert calls[0]["extra_body"] == {"provider": {"require_parameters": True}}
+
+    res_pinned = clients.call_openrouter(
+        model_id="qwen/qwen-vl-mock",
+        system_prompt=prompts.SYSTEM_PROMPT,
+        user_prompt=prompts.W0_USER_PROMPT,
+        image_path=img_path,
+        schema_cls=prompts.W0Output,
+        temperature=0.3,
+        top_p=0.95,
+        provider_order=["alibaba"],
+        api_key="test-key",
+    )
+    assert res_pinned["status"] == "ok"
+    assert res_pinned["openrouter_provider_returned"] == "alibaba"
+    assert calls[1]["extra_body"] == {
+        "provider": {
+            "order": ["alibaba"],
+            "allow_fallbacks": False,
+            "require_parameters": True,
+        }
+    }
+
+
+def test_collect_server_default_sampling_and_openrouter_provenance(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    oasis_csv, images_dir = _create_synthetic_oasis(tmp_path, count=100)
+    manifests_dir = tmp_path / "manifests"
+    sample_oasis.main(
+        [
+            "--mode",
+            "pilot50",
+            "--oasis-csv",
+            str(oasis_csv),
+            "--images-dir",
+            str(images_dir),
+            "--out-dir",
+            str(manifests_dir),
+        ]
+    )
+    manifest_path = manifests_dir / "manifest_pilot50.csv"
+
+    google_calls: list[dict] = []
+
+    def mock_google(**kwargs):
+        google_calls.append(kwargs)
+        return {
+            "raw_text": json.dumps(
+                {
+                    "visual_cue": "Bright sky.",
+                    "valence": 7,
+                    "valence_insufficient": False,
+                    "arousal": 4,
+                    "arousal_insufficient": False,
+                }
+            ),
+            "model_version_returned": "gemini-3.5-flash-lite",
+            "prompt_tokens": 10,
+            "completion_tokens": 12,
+            "latency_ms": 15.0,
+            "status": "ok",
+            "error_message": None,
+            "schema_fallback_used": False,
+            "openrouter_provider_returned": None,
+        }
+
+    monkeypatch.setitem(collect.PROVIDER_CLIENTS, "google", mock_google)
+    google_jsonl = tmp_path / "runs" / "google_default.jsonl"
+    google_args = collect.parse_args(
+        [
+            "--provider",
+            "google",
+            "--model",
+            "gemini-3.5-flash-lite",
+            "--manifest",
+            str(manifest_path),
+            "--images-dir",
+            str(images_dir),
+            "--conditions",
+            "W0",
+            "--replications",
+            "1",
+            "--researcher",
+            "TestResearcher",
+            "--out",
+            str(google_jsonl),
+            "--limit",
+            "1",
+            "--sleep",
+            "0",
+        ]
+    )
+    collect.run_collection(google_args)
+    out_text = capsys.readouterr().out
+    assert "server-default sampling" in out_text
+    assert google_calls[0]["temperature"] is None
+    assert google_calls[0]["top_p"] is None
+
+    google_rec = json.loads(google_jsonl.read_text(encoding="utf-8").strip())
+    assert google_rec["sampling_mode"] == "server_default"
+    assert google_rec["temperature"] is None
+    assert google_rec["top_p"] is None
+
+    # OpenRouter run with --openrouter-provider alibaba and --temp none
+    or_calls: list[dict] = []
+
+    def mock_openrouter(**kwargs):
+        or_calls.append(kwargs)
+        return {
+            "raw_text": json.dumps(
+                {
+                    "visual_cue": "Ocean waves.",
+                    "valence": 6,
+                    "valence_insufficient": False,
+                    "arousal": 5,
+                    "arousal_insufficient": False,
+                }
+            ),
+            "model_version_returned": "qwen/qwen-vl-mock",
+            "prompt_tokens": 14,
+            "completion_tokens": 16,
+            "latency_ms": 30.0,
+            "status": "ok",
+            "error_message": None,
+            "schema_fallback_used": False,
+            "openrouter_provider_returned": "alibaba",
+        }
+
+    monkeypatch.setitem(collect.PROVIDER_CLIENTS, "openrouter", mock_openrouter)
+    or_jsonl = tmp_path / "runs" / "openrouter_pinned.jsonl"
+    or_args = collect.parse_args(
+        [
+            "--provider",
+            "openrouter",
+            "--model",
+            "qwen/qwen-vl-mock",
+            "--manifest",
+            str(manifest_path),
+            "--images-dir",
+            str(images_dir),
+            "--conditions",
+            "W0",
+            "--replications",
+            "1",
+            "--researcher",
+            "TestResearcher",
+            "--out",
+            str(or_jsonl),
+            "--temp",
+            "none",
+            "--top-p",
+            "none",
+            "--openrouter-provider",
+            "alibaba",
+            "--limit",
+            "1",
+            "--sleep",
+            "0",
+        ]
+    )
+    collect.run_collection(or_args)
+    assert or_calls[0]["provider_order"] == ["alibaba"]
+    assert or_calls[0]["temperature"] is None
+    assert or_calls[0]["top_p"] is None
+
+    or_rec = json.loads(or_jsonl.read_text(encoding="utf-8").strip())
+    assert or_rec["sampling_mode"] == "server_default"
+    assert or_rec["openrouter_provider_requested"] == "alibaba"
+    assert or_rec["openrouter_provider_returned"] == "alibaba"
+
+    export_csv = tmp_path / "runs" / "combined_clean.csv"
+    inspect_runs.main(["--runs-dir", str(tmp_path / "runs"), "--export-csv", str(export_csv)])
+    summary_out = capsys.readouterr().out
+    assert "or_provider" in summary_out
+    assert "alibaba" in summary_out
+
+    with export_csv.open("r", encoding="utf-8", newline="") as handle:
+        exported = list(csv.DictReader(handle))
+    assert len(exported) == 2
+    by_provider = {r["provider"]: r for r in exported}
+    assert by_provider["google"]["sampling_mode"] == "server_default"
+    assert by_provider["openrouter"]["openrouter_provider_requested"] == "alibaba"
+    assert by_provider["openrouter"]["openrouter_provider_returned"] == "alibaba"

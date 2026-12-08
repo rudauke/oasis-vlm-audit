@@ -44,6 +44,7 @@ def _make_result(
     status: str = "ok",
     error_message: str | None = None,
     schema_fallback_used: bool = False,
+    openrouter_provider_returned: str | None = None,
 ) -> dict[str, Any]:
     return {
         "raw_text": raw_text,
@@ -54,6 +55,7 @@ def _make_result(
         "status": status,
         "error_message": error_message,
         "schema_fallback_used": schema_fallback_used,
+        "openrouter_provider_returned": openrouter_provider_returned,
     }
 
 
@@ -120,8 +122,8 @@ def call_google(
     user_prompt: str,
     image_path: Path,
     schema_cls: type[BaseModel],
-    temperature: float,
-    top_p: float,
+    temperature: float | None = None,
+    top_p: float | None = None,
     api_key: str | None = None,
 ) -> dict[str, Any]:
     """Stateless Google AI Studio call using google-genai."""
@@ -133,13 +135,16 @@ def call_google(
         types.Part.from_bytes(data=image_bytes, mime_type="image/jpeg"),
         user_prompt,
     ]
-    config = types.GenerateContentConfig(
-        system_instruction=system_prompt,
-        temperature=temperature,
-        top_p=top_p,
-        response_mime_type="application/json",
-        response_schema=schema_cls,
-    )
+    config_kwargs: dict[str, Any] = {
+        "system_instruction": system_prompt,
+        "response_mime_type": "application/json",
+        "response_json_schema": build_strict_json_schema(schema_cls),
+    }
+    if temperature is not None:
+        config_kwargs["temperature"] = temperature
+    if top_p is not None:
+        config_kwargs["top_p"] = top_p
+    config = types.GenerateContentConfig(**config_kwargs)
 
     start = time.perf_counter()
     try:
@@ -218,6 +223,17 @@ def _is_unsupported_json_schema_error(exc: openai.BadRequestError) -> bool:
     )
 
 
+def build_openrouter_provider_body(
+    provider_order: list[str] | None = None,
+) -> dict[str, Any]:
+    """Build OpenRouter provider routing payload for extra_body."""
+    provider_cfg: dict[str, Any] = {"require_parameters": True}
+    if provider_order:
+        provider_cfg["order"] = list(provider_order)
+        provider_cfg["allow_fallbacks"] = False
+    return {"provider": provider_cfg}
+
+
 @retry(
     retry=retry_if_exception_type(_TransientAPIError),
     stop=stop_after_attempt(4),
@@ -229,18 +245,24 @@ def _openrouter_create_with_retry(
     *,
     model_id: str,
     messages: list[dict[str, Any]],
-    temperature: float,
-    top_p: float,
+    temperature: float | None,
+    top_p: float | None,
     response_format: dict[str, Any],
+    extra_body: dict[str, Any],
 ) -> Any:
+    create_kwargs: dict[str, Any] = {
+        "model": model_id,
+        "messages": messages,
+        "response_format": response_format,
+        "extra_body": extra_body,
+    }
+    if temperature is not None:
+        create_kwargs["temperature"] = temperature
+    if top_p is not None:
+        create_kwargs["top_p"] = top_p
+
     try:
-        return client.chat.completions.create(
-            model=model_id,
-            messages=messages,
-            temperature=temperature,
-            top_p=top_p,
-            response_format=response_format,
-        )
+        return client.chat.completions.create(**create_kwargs)
     except (openai.RateLimitError, openai.APITimeoutError, openai.APIConnectionError, openai.InternalServerError) as exc:
         raise _TransientAPIError(str(exc)) from exc
     except openai.APIStatusError as exc:
@@ -258,8 +280,9 @@ def call_openrouter(
     user_prompt: str,
     image_path: Path,
     schema_cls: type[BaseModel],
-    temperature: float,
-    top_p: float,
+    temperature: float | None = None,
+    top_p: float | None = None,
+    provider_order: list[str] | None = None,
     api_key: str | None = None,
 ) -> dict[str, Any]:
     """Stateless OpenRouter call using the OpenAI-compatible client."""
@@ -288,6 +311,7 @@ def call_openrouter(
             "schema": build_strict_json_schema(schema_cls),
         },
     }
+    extra_body = build_openrouter_provider_body(provider_order)
 
     fallback_used = False
     start = time.perf_counter()
@@ -300,6 +324,7 @@ def call_openrouter(
                 temperature=temperature,
                 top_p=top_p,
                 response_format=strict_format,
+                extra_body=extra_body,
             )
         except openai.BadRequestError as exc:
             if not _is_unsupported_json_schema_error(exc):
@@ -316,6 +341,7 @@ def call_openrouter(
                 temperature=temperature,
                 top_p=top_p,
                 response_format={"type": "json_object"},
+                extra_body=extra_body,
             )
     except Exception as exc:
         latency_ms = (time.perf_counter() - start) * 1000.0
@@ -331,6 +357,9 @@ def call_openrouter(
     prompt_tokens = getattr(usage, "prompt_tokens", None) if usage else None
     completion_tokens = getattr(usage, "completion_tokens", None) if usage else None
     model_version = getattr(response, "model", None)
+    openrouter_provider_returned = getattr(response, "provider", None) or (
+        getattr(response, "model_extra", None) or {}
+    ).get("provider")
 
     choices = getattr(response, "choices", None) or []
     if not choices:
@@ -342,6 +371,7 @@ def call_openrouter(
             status="api_error",
             error_message="OpenRouter response contained no choices.",
             schema_fallback_used=fallback_used,
+            openrouter_provider_returned=openrouter_provider_returned,
         )
 
     choice = choices[0]
@@ -361,6 +391,7 @@ def call_openrouter(
             status="api_refusal",
             error_message=f"OpenRouter refusal: {reason}",
             schema_fallback_used=fallback_used,
+            openrouter_provider_returned=openrouter_provider_returned,
         )
 
     return _make_result(
@@ -371,6 +402,7 @@ def call_openrouter(
         latency_ms=latency_ms,
         status="ok",
         schema_fallback_used=fallback_used,
+        openrouter_provider_returned=openrouter_provider_returned,
     )
 
 
