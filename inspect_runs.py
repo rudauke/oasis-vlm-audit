@@ -9,6 +9,8 @@ from collections import defaultdict
 from pathlib import Path
 from typing import Any
 
+from prompts import CONDITION_SCHEMAS
+
 PARSED_OUTPUT_COLUMNS = [
     "cue_color_lighting",
     "cue_composition_texture",
@@ -53,7 +55,9 @@ METADATA_COLUMNS = [
     "latency_ms",
     "prompt_tokens",
     "completion_tokens",
+    "thinking_tokens",
     "schema_fallback_used",
+    "order_ok",
 ]
 
 EXPORT_COLUMNS = METADATA_COLUMNS + PARSED_OUTPUT_COLUMNS
@@ -78,6 +82,25 @@ def load_run_records(runs_dir: Path) -> list[dict[str, Any]]:
                 rec["source_file"] = path.name
                 records.append(rec)
     return records
+
+
+def check_json_key_order(record: dict[str, Any]) -> bool | None:
+    """Verify raw JSON key order matches the expected schema field order for ok records."""
+    if record.get("status") != "ok":
+        return None
+    schema_cls = CONDITION_SCHEMAS.get(str(record.get("condition", "")))
+    if schema_cls is None:
+        return None
+    raw_text = record.get("raw_response_text")
+    if not isinstance(raw_text, str) or not raw_text.strip():
+        return False
+    try:
+        parsed_raw = json.loads(raw_text)
+    except json.JSONDecodeError:
+        return False
+    if not isinstance(parsed_raw, dict):
+        return False
+    return list(parsed_raw.keys()) == list(schema_cls.model_fields.keys())
 
 
 def summarize_records(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -126,6 +149,7 @@ def summarize_records(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
             int(r.get("prompt_tokens") or 0) + int(r.get("completion_tokens") or 0)
             for r in items
         )
+        ord_err = sum(1 for r in ok_items if check_json_key_order(r) is False)
         latencies = [float(r["latency_ms"]) for r in items if r.get("latency_ms") is not None]
         mean_latency = sum(latencies) / len(latencies) if latencies else 0.0
 
@@ -150,6 +174,7 @@ def summarize_records(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 "aro_min": min(aro_scores) if aro_scores else None,
                 "aro_max": max(aro_scores) if aro_scores else None,
                 "total_tokens": total_tokens,
+                "ord_err": ord_err,
                 "mean_latency_ms": round(mean_latency, 1),
             }
         )
@@ -178,6 +203,7 @@ def format_summary_table(summaries: list[dict[str, Any]]) -> str:
         "val_range",
         "aro_range",
         "tokens",
+        "ord_err",
         "mean_ms",
     ]
     rows: list[list[str]] = []
@@ -204,6 +230,7 @@ def format_summary_table(summaries: list[dict[str, Any]]) -> str:
                 val_range,
                 aro_range,
                 str(s["total_tokens"]),
+                str(s["ord_err"]),
                 f"{s['mean_latency_ms']:.1f}",
             ]
         )
@@ -228,6 +255,7 @@ def export_flat_csv(records: list[dict[str, Any]], out_csv: Path) -> None:
         for rec in records:
             parsed = rec.get("parsed_output") if isinstance(rec.get("parsed_output"), dict) else {}
             flat_row = {col: rec.get(col) for col in METADATA_COLUMNS}
+            flat_row["order_ok"] = check_json_key_order(rec)
             for col in PARSED_OUTPUT_COLUMNS:
                 flat_row[col] = parsed.get(col)
             writer.writerow(flat_row)

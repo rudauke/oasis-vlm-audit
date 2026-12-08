@@ -6,6 +6,7 @@ import argparse
 import csv
 import json
 import random
+import sys
 import time
 import uuid
 from datetime import datetime, timezone
@@ -79,9 +80,18 @@ def load_manifest(manifest_path: Path, limit: int | None = None) -> list[dict[st
     return rows
 
 
-def load_completed_keys(out_path: Path) -> set[tuple[str, str, int, str]]:
-    """Collect (model_id, condition, replication_idx, image_id) with status == 'ok'."""
-    completed: set[tuple[str, str, int, str]] = set()
+class PromptHashMismatchError(ValueError):
+    """Raised when --resume encounters an existing ok record with a different prompt_sha256."""
+
+
+def load_completed_keys(
+    out_path: Path,
+    *,
+    model_id: str | None = None,
+    expected_prompt_hashes: dict[str, str] | None = None,
+) -> set[tuple[str, str, str, int, str]]:
+    """Collect (model_id, condition, prompt_sha256, replication_idx, image_id) with status == 'ok'."""
+    completed: set[tuple[str, str, str, int, str]] = set()
     if not out_path.is_file():
         return completed
 
@@ -95,10 +105,27 @@ def load_completed_keys(out_path: Path) -> set[tuple[str, str, int, str]]:
             except json.JSONDecodeError as exc:
                 raise ValueError(f"Corrupt JSONL line {line_num} in {out_path}: {exc}") from exc
             if record.get("status") == "ok":
+                rec_model = str(record["model_id"])
+                rec_cond = str(record["condition"])
+                rec_hash = str(record.get("prompt_sha256") or "")
+                if (
+                    model_id is not None
+                    and expected_prompt_hashes is not None
+                    and rec_model == model_id
+                    and rec_cond in expected_prompt_hashes
+                    and rec_hash != expected_prompt_hashes[rec_cond]
+                ):
+                    raise PromptHashMismatchError(
+                        f"Prompt version mismatch in {out_path} for model='{model_id}', "
+                        f"condition='{rec_cond}': existing ok record has prompt_sha256={rec_hash}, "
+                        f"current prompt_sha256={expected_prompt_hashes[rec_cond]}. "
+                        "Use a new --out file to avoid mixing prompt versions."
+                    )
                 completed.add(
                     (
-                        str(record["model_id"]),
-                        str(record["condition"]),
+                        rec_model,
+                        rec_cond,
+                        rec_hash,
                         int(record["replication_idx"]),
                         str(record["image_id"]),
                     )
@@ -296,13 +323,22 @@ def run_collection(
     }
     all_tasks = build_schedule(manifest_rows, conditions, replication_indices, args.seed)
 
-    completed_keys = load_completed_keys(args.out) if args.resume else set()
+    completed_keys = (
+        load_completed_keys(
+            args.out,
+            model_id=args.model,
+            expected_prompt_hashes=prompt_hashes,
+        )
+        if args.resume
+        else set()
+    )
     remaining_tasks = [
         task
         for task in all_tasks
         if (
             args.model,
             task["condition"],
+            prompt_hashes[task["condition"]],
             task["replication_idx"],
             str(task["row"]["image_id"]),
         )
@@ -427,6 +463,7 @@ def run_collection(
                 "latency_ms": result.get("latency_ms"),
                 "prompt_tokens": result.get("prompt_tokens"),
                 "completion_tokens": result.get("completion_tokens"),
+                "thinking_tokens": result.get("thinking_tokens"),
                 "schema_fallback_used": result.get("schema_fallback_used", False),
             }
 
@@ -448,7 +485,11 @@ def run_collection(
 def main(argv: list[str] | None = None) -> None:
     load_dotenv()
     args = parse_args(argv)
-    summary = run_collection(args)
+    try:
+        summary = run_collection(args)
+    except PromptHashMismatchError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        sys.exit(1)
     if not args.dry_run:
         print(
             f"Collection finished: executed={summary['executed']}, "

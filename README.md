@@ -68,6 +68,8 @@ For OpenRouter, run the same steps with `--provider openrouter --model <YOUR_OPE
 
 For Google `gemini-3.5*` / `gemini-4*` models (or whenever `--temp none --top-p none` is passed), `collect.py` automatically omits `temperature` and `top_p` and logs `sampling_mode: "server_default"`.
 
+`--resume` checks `prompt_sha256` consistency (exiting with an error if the prompt version changed), `thinking_tokens` are logged when returned by providers, and `inspect_runs.py` audits JSON key order (`order_ok` in CSV, `ord_err` in summary table).
+
 To run temporal-drift replications on separate calendar days, use `--only-replications 1,2,3` on Day 1 and `--only-replications 4` on Day 2.
 
 ### 5. Audit and export flat CSV (all statuses preserved)

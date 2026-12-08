@@ -11,17 +11,17 @@ SYSTEM_PROMPT = """You are a psychometric rater evaluating the emotional respons
 CRITICAL RULES:
 1. Evaluate the emotion EVOKED IN THE VIEWER, not merely the facial expression or emotion depicted inside the image.
 2. Base your judgment strictly on observable visual evidence in the image.
-3. Use an integer scale from 1 to 10.
-4. If the image is visually ambiguous, emotionally neutral, or contains conflicting cues that prevent a reliable rating, set the corresponding *_insufficient flag to true and the numeric score to null. Do NOT guess or force a rating.
+3. Use an integer scale from 1 to 10 (where 5–6 represents a neutral or moderate midpoint).
+4. If the image is visually ambiguous, unidentifiable, or contains strongly conflicting cues that prevent a reliable rating, set the corresponding *_insufficient flag to true and the numeric score to null. Do NOT guess or force a rating. Emotionally neutral images should be rated near the midpoint (5–6), NOT marked as insufficient.
 5. Return ONLY valid JSON matching the requested schema."""
 
 W0_USER_PROMPT = """Evaluate the viewer-evoked emotional response for this image.
-Return a JSON object with:
-- "visual_cue": one short, literal description of a concrete observable visual element in the image (no emotional interpretation).
-- "valence": integer from 1 (strongly negative/aversive) to 10 (strongly positive/pleasant), or null if valence_insufficient is true.
-- "valence_insufficient": boolean (true if valence cannot be reliably rated, else false).
-- "arousal": integer from 1 (very calm/low activation) to 10 (highly intense/high activation), or null if arousal_insufficient is true.
-- "arousal_insufficient": boolean (true if arousal cannot be reliably rated, else false)."""
+Return a JSON object with the fields in this exact order:
+- "valence_insufficient": boolean (true if valence cannot be reliably rated due to ambiguity or conflicting cues, else false).
+- "valence": integer from 1 (strongly negative/aversive) to 10 (strongly positive/pleasant), with 5–6 as neutral, or null if valence_insufficient is true.
+- "arousal_insufficient": boolean (true if arousal cannot be reliably rated due to ambiguity or conflicting cues, else false).
+- "arousal": integer from 1 (very calm/low activation) to 10 (highly intense/high activation), with 5–6 as moderate, or null if arousal_insufficient is true.
+- "visual_cue": one short, literal description of a concrete observable visual element in the image (no emotional interpretation)."""
 
 W1_USER_PROMPT = """Evaluate the viewer-evoked emotional response for this image by first describing its observable visual properties, then providing your ratings.
 Return a JSON object with the fields in this exact order:
@@ -29,10 +29,10 @@ Return a JSON object with the fields in this exact order:
 - "cue_composition_texture": one concise sentence describing observable framing, visual dynamics, and texture.
 - "cue_subject_context": one concise sentence describing observable objects, people, or setting without inferring internal mental states.
 - "visual_cue": the single most decisive literal visual element supporting your rating.
-- "valence": integer from 1 (strongly negative/aversive) to 10 (strongly positive/pleasant), or null if valence_insufficient is true.
-- "valence_insufficient": boolean (true if valence cannot be reliably rated, else false).
-- "arousal": integer from 1 (very calm/low activation) to 10 (highly intense/high activation), or null if arousal_insufficient is true.
-- "arousal_insufficient": boolean (true if arousal cannot be reliably rated, else false)."""
+- "valence_insufficient": boolean (true if valence cannot be reliably rated due to ambiguity or conflicting cues, else false).
+- "valence": integer from 1 (strongly negative/aversive) to 10 (strongly positive/pleasant), with 5–6 as neutral, or null if valence_insufficient is true.
+- "arousal_insufficient": boolean (true if arousal cannot be reliably rated due to ambiguity or conflicting cues, else false).
+- "arousal": integer from 1 (very calm/low activation) to 10 (highly intense/high activation), with 5–6 as moderate, or null if arousal_insufficient is true."""
 
 
 def get_prompt_hash(system_prompt: str, user_prompt: str) -> str:
@@ -74,11 +74,11 @@ class _AffectiveOutputBase(BaseModel):
 class W0Output(_AffectiveOutputBase):
     """Schema for Condition W0 (Direct Affective Rating)."""
 
-    visual_cue: str
-    valence: Optional[int] = Field(default=None, ge=1, le=10)
     valence_insufficient: bool
-    arousal: Optional[int] = Field(default=None, ge=1, le=10)
+    valence: Optional[int] = Field(default=None, ge=1, le=10)
     arousal_insufficient: bool
+    arousal: Optional[int] = Field(default=None, ge=1, le=10)
+    visual_cue: str
 
 
 class W1Output(_AffectiveOutputBase):
@@ -88,10 +88,10 @@ class W1Output(_AffectiveOutputBase):
     cue_composition_texture: str
     cue_subject_context: str
     visual_cue: str
-    valence: Optional[int] = Field(default=None, ge=1, le=10)
     valence_insufficient: bool
-    arousal: Optional[int] = Field(default=None, ge=1, le=10)
+    valence: Optional[int] = Field(default=None, ge=1, le=10)
     arousal_insufficient: bool
+    arousal: Optional[int] = Field(default=None, ge=1, le=10)
 
 
 CONDITION_PROMPTS: dict[str, str] = {

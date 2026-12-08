@@ -40,6 +40,7 @@ def _make_result(
     model_version_returned: str | None = None,
     prompt_tokens: int | None = None,
     completion_tokens: int | None = None,
+    thinking_tokens: int | None = None,
     latency_ms: float = 0.0,
     status: str = "ok",
     error_message: str | None = None,
@@ -51,6 +52,7 @@ def _make_result(
         "model_version_returned": model_version_returned,
         "prompt_tokens": prompt_tokens,
         "completion_tokens": completion_tokens,
+        "thinking_tokens": thinking_tokens,
         "latency_ms": round(latency_ms, 2),
         "status": status,
         "error_message": error_message,
@@ -161,6 +163,7 @@ def call_google(
     usage = getattr(response, "usage_metadata", None)
     prompt_tokens = getattr(usage, "prompt_token_count", None) if usage else None
     completion_tokens = getattr(usage, "candidates_token_count", None) if usage else None
+    thinking_tokens = getattr(usage, "thoughts_token_count", None) if usage else None
     model_version = getattr(response, "model_version", None)
 
     prompt_feedback = getattr(response, "prompt_feedback", None)
@@ -172,6 +175,7 @@ def call_google(
             model_version_returned=model_version,
             prompt_tokens=prompt_tokens,
             completion_tokens=completion_tokens,
+            thinking_tokens=thinking_tokens,
             latency_ms=latency_ms,
             status="api_refusal",
             error_message=f"Google prompt_feedback.block_reason={block_str}",
@@ -186,6 +190,7 @@ def call_google(
                 model_version_returned=model_version,
                 prompt_tokens=prompt_tokens,
                 completion_tokens=completion_tokens,
+                thinking_tokens=thinking_tokens,
                 latency_ms=latency_ms,
                 status="api_refusal",
                 error_message=f"Google candidate finish_reason={finish_reason}",
@@ -201,16 +206,27 @@ def call_google(
         model_version_returned=model_version,
         prompt_tokens=prompt_tokens,
         completion_tokens=completion_tokens,
+        thinking_tokens=thinking_tokens,
         latency_ms=latency_ms,
         status="ok",
     )
 
 
 def _encode_image_data_uri(image_path: Path) -> str:
+    if image_path.suffix.lower() in {".jpg", ".jpeg"}:
+        try:
+            with Image.open(image_path) as img:
+                if img.format == "JPEG" and img.mode in ("RGB", "L"):
+                    raw_bytes = image_path.read_bytes()
+                    encoded = base64.b64encode(raw_bytes).decode("ascii")
+                    return f"data:image/jpeg;base64,{encoded}"
+        except Exception:
+            pass
+
     with Image.open(image_path) as img:
         rgb = img.convert("RGB")
         buf = io.BytesIO()
-        rgb.save(buf, format="JPEG")
+        rgb.save(buf, format="JPEG", quality=95)
     encoded = base64.b64encode(buf.getvalue()).decode("ascii")
     return f"data:image/jpeg;base64,{encoded}"
 
@@ -356,6 +372,11 @@ def call_openrouter(
     usage = getattr(response, "usage", None)
     prompt_tokens = getattr(usage, "prompt_tokens", None) if usage else None
     completion_tokens = getattr(usage, "completion_tokens", None) if usage else None
+    details = getattr(usage, "completion_tokens_details", None) if usage else None
+    if isinstance(details, dict):
+        thinking_tokens = details.get("reasoning_tokens")
+    else:
+        thinking_tokens = getattr(details, "reasoning_tokens", None) if details else None
     model_version = getattr(response, "model", None)
     openrouter_provider_returned = getattr(response, "provider", None) or (
         getattr(response, "model_extra", None) or {}
@@ -367,6 +388,7 @@ def call_openrouter(
             model_version_returned=model_version,
             prompt_tokens=prompt_tokens,
             completion_tokens=completion_tokens,
+            thinking_tokens=thinking_tokens,
             latency_ms=latency_ms,
             status="api_error",
             error_message="OpenRouter response contained no choices.",
@@ -387,6 +409,7 @@ def call_openrouter(
             model_version_returned=model_version,
             prompt_tokens=prompt_tokens,
             completion_tokens=completion_tokens,
+            thinking_tokens=thinking_tokens,
             latency_ms=latency_ms,
             status="api_refusal",
             error_message=f"OpenRouter refusal: {reason}",
@@ -399,6 +422,7 @@ def call_openrouter(
         model_version_returned=model_version,
         prompt_tokens=prompt_tokens,
         completion_tokens=completion_tokens,
+        thinking_tokens=thinking_tokens,
         latency_ms=latency_ms,
         status="ok",
         schema_fallback_used=fallback_used,

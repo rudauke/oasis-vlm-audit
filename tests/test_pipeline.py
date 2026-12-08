@@ -87,18 +87,26 @@ def test_prompt_hash_deterministic_and_sensitive() -> None:
     assert h1 != h3
 
 
-def test_w1_output_preserves_exact_field_order() -> None:
-    expected_order = [
+def test_schemas_preserve_exact_field_order() -> None:
+    expected_w0 = [
+        "valence_insufficient",
+        "valence",
+        "arousal_insufficient",
+        "arousal",
+        "visual_cue",
+    ]
+    expected_w1 = [
         "cue_color_lighting",
         "cue_composition_texture",
         "cue_subject_context",
         "visual_cue",
-        "valence",
         "valence_insufficient",
-        "arousal",
+        "valence",
         "arousal_insufficient",
+        "arousal",
     ]
-    assert list(prompts.W1Output.model_fields.keys()) == expected_order
+    assert list(prompts.W0Output.model_fields.keys()) == expected_w0
+    assert list(prompts.W1Output.model_fields.keys()) == expected_w1
 
 
 def test_output_schemas_valid_and_insufficient_coercion() -> None:
@@ -1025,3 +1033,297 @@ def test_collect_server_default_sampling_and_openrouter_provenance(
     assert by_provider["google"]["sampling_mode"] == "server_default"
     assert by_provider["openrouter"]["openrouter_provider_requested"] == "alibaba"
     assert by_provider["openrouter"]["openrouter_provider_returned"] == "alibaba"
+
+
+def test_openrouter_raw_jpeg_passthrough_and_png_fallback(tmp_path: Path) -> None:
+    import base64
+
+    rgb_jpg = tmp_path / "rgb.jpg"
+    Image.new("RGB", (12, 12), color=(40, 80, 120)).save(rgb_jpg, format="JPEG", quality=92)
+    rgb_uri = clients._encode_image_data_uri(rgb_jpg)
+    assert rgb_uri.startswith("data:image/jpeg;base64,")
+    assert base64.b64decode(rgb_uri.split(",", 1)[1]) == rgb_jpg.read_bytes()
+
+    gray_jpg = tmp_path / "gray.jpeg"
+    Image.new("L", (12, 12), color=128).save(gray_jpg, format="JPEG", quality=90)
+    gray_uri = clients._encode_image_data_uri(gray_jpg)
+    assert gray_uri.startswith("data:image/jpeg;base64,")
+    assert base64.b64decode(gray_uri.split(",", 1)[1]) == gray_jpg.read_bytes()
+
+    png_path = tmp_path / "fallback.png"
+    Image.new("RGBA", (12, 12), color=(10, 20, 30, 255)).save(png_path, format="PNG")
+    png_uri = clients._encode_image_data_uri(png_path)
+    assert png_uri.startswith("data:image/jpeg;base64,")
+    decoded = base64.b64decode(png_uri.split(",", 1)[1])
+    assert decoded[:2] == b"\xff\xd8"
+
+
+def test_thinking_tokens_extraction(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    img_path = tmp_path / "sample.jpg"
+    _write_dummy_jpeg(img_path)
+
+    # Google thoughts_token_count
+    fake_google_resp = SimpleNamespace(
+        model_version="gemini-3.5-flash-lite",
+        usage_metadata=SimpleNamespace(
+            prompt_token_count=10,
+            candidates_token_count=20,
+            thoughts_token_count=128,
+        ),
+        prompt_feedback=None,
+        candidates=[SimpleNamespace(finish_reason="STOP")],
+        text=json.dumps(
+            {
+                "valence_insufficient": False,
+                "valence": 7,
+                "arousal_insufficient": False,
+                "arousal": 4,
+                "visual_cue": "Sunlit garden.",
+            }
+        ),
+    )
+    monkeypatch.setattr(
+        clients.genai,
+        "Client",
+        lambda **kwargs: SimpleNamespace(
+            models=SimpleNamespace(generate_content=lambda **kw: fake_google_resp)
+        ),
+    )
+    g_res = clients.call_google(
+        model_id="gemini-3.5-flash-lite",
+        system_prompt=prompts.SYSTEM_PROMPT,
+        user_prompt=prompts.W0_USER_PROMPT,
+        image_path=img_path,
+        schema_cls=prompts.W0Output,
+        api_key="test-key",
+    )
+    assert g_res["thinking_tokens"] == 128
+
+    # OpenRouter completion_tokens_details.reasoning_tokens
+    fake_or_resp = SimpleNamespace(
+        model="qwen/qwen-vl-mock",
+        provider="alibaba",
+        usage=SimpleNamespace(
+            prompt_tokens=15,
+            completion_tokens=25,
+            completion_tokens_details=SimpleNamespace(reasoning_tokens=64),
+        ),
+        choices=[
+            SimpleNamespace(
+                finish_reason="stop",
+                message=SimpleNamespace(
+                    content=json.dumps(
+                        {
+                            "valence_insufficient": False,
+                            "valence": 6,
+                            "arousal_insufficient": False,
+                            "arousal": 3,
+                            "visual_cue": "Quiet street.",
+                        }
+                    ),
+                    refusal=None,
+                ),
+            )
+        ],
+    )
+    monkeypatch.setattr(
+        clients.openai,
+        "OpenAI",
+        lambda **kwargs: SimpleNamespace(
+            chat=SimpleNamespace(
+                completions=SimpleNamespace(create=lambda **kw: fake_or_resp)
+            )
+        ),
+    )
+    or_res = clients.call_openrouter(
+        model_id="qwen/qwen-vl-mock",
+        system_prompt=prompts.SYSTEM_PROMPT,
+        user_prompt=prompts.W0_USER_PROMPT,
+        image_path=img_path,
+        schema_cls=prompts.W0Output,
+        temperature=0.3,
+        top_p=0.95,
+        api_key="test-key",
+    )
+    assert or_res["thinking_tokens"] == 64
+
+
+def test_resume_prompt_hash_mismatch_guard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    oasis_csv, images_dir = _create_synthetic_oasis(tmp_path, count=100)
+    manifests_dir = tmp_path / "manifests"
+    sample_oasis.main(
+        [
+            "--mode",
+            "pilot50",
+            "--oasis-csv",
+            str(oasis_csv),
+            "--images-dir",
+            str(images_dir),
+            "--out-dir",
+            str(manifests_dir),
+        ]
+    )
+    manifest_path = manifests_dir / "manifest_pilot50.csv"
+    out_jsonl = tmp_path / "runs" / "mismatch.jsonl"
+    out_jsonl.parent.mkdir(parents=True, exist_ok=True)
+    out_jsonl.write_text(
+        json.dumps(
+            {
+                "model_id": "mock-vlm",
+                "condition": "W0",
+                "prompt_sha256": "stale_hash_0000",
+                "replication_idx": 1,
+                "image_id": "I001",
+                "status": "ok",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    monkeypatch.setitem(
+        collect.PROVIDER_CLIENTS,
+        "google",
+        lambda **kw: (_ for _ in ()).throw(AssertionError("Should not call API on mismatch")),
+    )
+
+    with pytest.raises(collect.PromptHashMismatchError, match="Prompt version mismatch"):
+        args = collect.parse_args(
+            [
+                "--provider",
+                "google",
+                "--model",
+                "mock-vlm",
+                "--manifest",
+                str(manifest_path),
+                "--images-dir",
+                str(images_dir),
+                "--conditions",
+                "W0",
+                "--replications",
+                "1",
+                "--researcher",
+                "TestResearcher",
+                "--out",
+                str(out_jsonl),
+                "--limit",
+                "1",
+                "--resume",
+            ]
+        )
+        collect.run_collection(args)
+
+    with pytest.raises(SystemExit) as exc_info:
+        collect.main(
+            [
+                "--provider",
+                "google",
+                "--model",
+                "mock-vlm",
+                "--manifest",
+                str(manifest_path),
+                "--images-dir",
+                str(images_dir),
+                "--conditions",
+                "W0",
+                "--replications",
+                "1",
+                "--researcher",
+                "TestResearcher",
+                "--out",
+                str(out_jsonl),
+                "--limit",
+                "1",
+                "--resume",
+            ]
+        )
+    assert exc_info.value.code == 1
+
+
+def test_inspect_runs_json_key_order_audit(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    runs_dir = tmp_path / "runs"
+    runs_dir.mkdir(parents=True, exist_ok=True)
+    jsonl_path = runs_dir / "order_audit.jsonl"
+
+    w0_ordered = json.dumps(
+        {
+            "valence_insufficient": False,
+            "valence": 7,
+            "arousal_insufficient": False,
+            "arousal": 4,
+            "visual_cue": "Bright meadow.",
+        }
+    )
+    w0_reordered = json.dumps(
+        {
+            "visual_cue": "Bright meadow.",
+            "valence": 7,
+            "valence_insufficient": False,
+            "arousal": 4,
+            "arousal_insufficient": False,
+        }
+    )
+
+    records = [
+        {
+            "provider": "google",
+            "model_id": "mock-vlm",
+            "condition": "W0",
+            "researcher_name": "Tester",
+            "status": "ok",
+            "raw_response_text": w0_ordered,
+            "parsed_output": json.loads(w0_ordered),
+            "thinking_tokens": 42,
+            "prompt_tokens": 10,
+            "completion_tokens": 15,
+            "latency_ms": 20.0,
+        },
+        {
+            "provider": "google",
+            "model_id": "mock-vlm",
+            "condition": "W0",
+            "researcher_name": "Tester",
+            "status": "ok",
+            "raw_response_text": w0_reordered,
+            "parsed_output": json.loads(w0_reordered),
+            "thinking_tokens": 0,
+            "prompt_tokens": 10,
+            "completion_tokens": 15,
+            "latency_ms": 22.0,
+        },
+        {
+            "provider": "google",
+            "model_id": "mock-vlm",
+            "condition": "W0",
+            "researcher_name": "Tester",
+            "status": "api_refusal",
+            "raw_response_text": None,
+            "parsed_output": None,
+            "thinking_tokens": None,
+            "prompt_tokens": 10,
+            "completion_tokens": 0,
+            "latency_ms": 10.0,
+        },
+    ]
+    jsonl_path.write_text(
+        "\n".join(json.dumps(r) for r in records) + "\n",
+        encoding="utf-8",
+    )
+
+    export_csv = runs_dir / "combined_clean.csv"
+    inspect_runs.main(["--runs-dir", str(runs_dir), "--export-csv", str(export_csv)])
+    summary_out = capsys.readouterr().out
+    assert "ord_err" in summary_out
+    summaries = inspect_runs.summarize_records(inspect_runs.load_run_records(runs_dir))
+    assert summaries[0]["ord_err"] == 1
+
+    with export_csv.open("r", encoding="utf-8", newline="") as handle:
+        exported = list(csv.DictReader(handle))
+    assert [r["order_ok"] for r in exported] == ["True", "False", ""]
+    assert [r["thinking_tokens"] for r in exported] == ["42", "0", ""]
