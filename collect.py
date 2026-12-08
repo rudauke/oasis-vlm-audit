@@ -1,0 +1,366 @@
+"""Main CLI runner for OASIS multimodal VLM data collection."""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+import random
+import time
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Callable
+
+from dotenv import load_dotenv
+from pydantic import ValidationError
+from tqdm import tqdm
+
+from clients import PROVIDER_CLIENTS
+from prompts import CONDITION_PROMPTS, CONDITION_SCHEMAS, SYSTEM_PROMPT, get_prompt_hash
+
+
+def _parse_bool(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    return str(value).strip().lower() in {"true", "1", "yes"}
+
+
+def _parse_conditions(raw: str) -> list[str]:
+    conditions = [item.strip() for item in raw.split(",") if item.strip()]
+    if not conditions:
+        raise ValueError("At least one condition must be specified.")
+    for cond in conditions:
+        if cond not in CONDITION_PROMPTS:
+            raise ValueError(
+                f"Unknown condition '{cond}'. Expected one of {sorted(CONDITION_PROMPTS)}"
+            )
+    return conditions
+
+
+def _parse_replications(replications: int, only_replications: str | None) -> list[int]:
+    if only_replications:
+        reps = [int(item.strip()) for item in only_replications.split(",") if item.strip()]
+        if not reps or any(r < 1 for r in reps):
+            raise ValueError("--only-replications must be positive integers.")
+        return reps
+    if replications < 1:
+        raise ValueError("--replications must be >= 1.")
+    return list(range(1, replications + 1))
+
+
+def load_manifest(manifest_path: Path, limit: int | None = None) -> list[dict[str, Any]]:
+    """Load manifest CSV rows, optionally slicing to the first `limit` images."""
+    if not manifest_path.is_file():
+        raise FileNotFoundError(f"Manifest not found: {manifest_path}")
+
+    rows: list[dict[str, Any]] = []
+    with manifest_path.open("r", encoding="utf-8", newline="") as handle:
+        reader = csv.DictReader(handle)
+        for row in reader:
+            rows.append(
+                {
+                    "image_id": row["image_id"],
+                    "filename": row["filename"],
+                    "theme": row["theme"],
+                    "category": row["category"],
+                    "stratum": row["stratum"],
+                    "is_ambiguous": _parse_bool(row["is_ambiguous"]),
+                    "oasis_valence_mean": float(row["oasis_valence_mean"]),
+                    "oasis_valence_sd": float(row["oasis_valence_sd"]),
+                    "oasis_arousal_mean": float(row["oasis_arousal_mean"]),
+                    "oasis_arousal_sd": float(row["oasis_arousal_sd"]),
+                }
+            )
+    if limit is not None:
+        if limit < 1:
+            raise ValueError("--limit must be >= 1.")
+        rows = rows[:limit]
+    return rows
+
+
+def load_completed_keys(out_path: Path) -> set[tuple[str, str, int, str]]:
+    """Collect (model_id, condition, replication_idx, image_id) with status == 'ok'."""
+    completed: set[tuple[str, str, int, str]] = set()
+    if not out_path.is_file():
+        return completed
+
+    with out_path.open("r", encoding="utf-8") as handle:
+        for line_num, line in enumerate(handle, start=1):
+            stripped = line.strip()
+            if not stripped:
+                continue
+            try:
+                record = json.loads(stripped)
+            except json.JSONDecodeError as exc:
+                raise ValueError(f"Corrupt JSONL line {line_num} in {out_path}: {exc}") from exc
+            if record.get("status") == "ok":
+                completed.add(
+                    (
+                        str(record["model_id"]),
+                        str(record["condition"]),
+                        int(record["replication_idx"]),
+                        str(record["image_id"]),
+                    )
+                )
+    return completed
+
+
+def build_schedule(
+    manifest_rows: list[dict[str, Any]],
+    conditions: list[str],
+    replication_indices: list[int],
+    seed: int,
+) -> list[dict[str, Any]]:
+    """Build deterministic per-(condition, replication) shuffled call schedule."""
+    tasks: list[dict[str, Any]] = []
+    for condition in conditions:
+        for replication_idx in replication_indices:
+            ordered = list(manifest_rows)
+            rng = random.Random(f"{seed}_{condition}_{replication_idx}")
+            rng.shuffle(ordered)
+            for presentation_order_idx, row in enumerate(ordered, start=1):
+                tasks.append(
+                    {
+                        "condition": condition,
+                        "replication_idx": replication_idx,
+                        "presentation_order_idx": presentation_order_idx,
+                        "row": row,
+                    }
+                )
+    return tasks
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Run stateless VLM affective rating collection on OASIS images."
+    )
+    parser.add_argument("--provider", choices=["google", "openrouter"], required=True)
+    parser.add_argument("--model", required=True, help="Exact API model ID string.")
+    parser.add_argument(
+        "--manifest",
+        type=Path,
+        default=Path("manifests/manifest_pilot50.csv"),
+        help="Path to manifest CSV (default: manifests/manifest_pilot50.csv).",
+    )
+    parser.add_argument(
+        "--images-dir",
+        type=Path,
+        default=Path("data/images"),
+        help="Directory containing OASIS .jpg images (default: data/images).",
+    )
+    parser.add_argument(
+        "--conditions",
+        default="W0,W1",
+        help="Comma-separated conditions (default: W0,W1).",
+    )
+    parser.add_argument(
+        "--replications",
+        type=int,
+        default=4,
+        help="Number of replications per condition (default: 4).",
+    )
+    parser.add_argument(
+        "--only-replications",
+        default=None,
+        help="Optional comma-separated replication indices (e.g., '1,2,3' or '4').",
+    )
+    parser.add_argument("--researcher", required=True, help="Researcher name for audit log.")
+    parser.add_argument(
+        "--out",
+        type=Path,
+        required=True,
+        help="Path to append-only .jsonl output file.",
+    )
+    parser.add_argument("--temp", type=float, default=0.3, help="Sampling temperature (default: 0.3).")
+    parser.add_argument("--top-p", type=float, default=0.95, help="Top-p nucleus sampling (default: 0.95).")
+    parser.add_argument("--seed", type=int, default=42, help="Random seed for order shuffling (default: 42).")
+    parser.add_argument(
+        "--limit",
+        type=int,
+        default=None,
+        help="Optional limit on number of manifest images (for smoke tests).",
+    )
+    parser.add_argument(
+        "--sleep",
+        type=float,
+        default=0.2,
+        help="Seconds to sleep between API calls (default: 0.2).",
+    )
+    parser.add_argument(
+        "--resume",
+        action="store_true",
+        help="Skip (model_id, condition, replication_idx, image_id) already logged with status=='ok'.",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Print execution plan and prompt hashes without calling any API.",
+    )
+    return parser.parse_args(argv)
+
+
+def run_collection(
+    args: argparse.Namespace,
+    client_fn: Callable[..., dict[str, Any]] | None = None,
+) -> dict[str, int]:
+    """Execute or dry-run the collection schedule; returns summary counts."""
+    conditions = _parse_conditions(args.conditions)
+    replication_indices = _parse_replications(args.replications, args.only_replications)
+    manifest_rows = load_manifest(args.manifest, limit=args.limit)
+
+    prompt_hashes = {
+        cond: get_prompt_hash(SYSTEM_PROMPT, CONDITION_PROMPTS[cond]) for cond in conditions
+    }
+    all_tasks = build_schedule(manifest_rows, conditions, replication_indices, args.seed)
+
+    completed_keys = load_completed_keys(args.out) if args.resume else set()
+    remaining_tasks = [
+        task
+        for task in all_tasks
+        if (
+            args.model,
+            task["condition"],
+            task["replication_idx"],
+            str(task["row"]["image_id"]),
+        )
+        not in completed_keys
+    ]
+    skipped_count = len(all_tasks) - len(remaining_tasks)
+
+    if args.dry_run:
+        print("=== DRY RUN EXECUTION PLAN ===")
+        print(f"Provider:        {args.provider}")
+        print(f"Model:           {args.model}")
+        print(f"Researcher:      {args.researcher}")
+        print(f"Manifest:        {args.manifest} ({len(manifest_rows)} images)")
+        print(f"Images dir:      {args.images_dir}")
+        print(f"Conditions:      {','.join(conditions)}")
+        print(f"Replications:    {replication_indices}")
+        print(f"Params:          temp={args.temp}, top_p={args.top_p}, seed={args.seed}, sleep={args.sleep}s")
+        print(f"Output JSONL:    {args.out} (resume={args.resume})")
+        print(f"Total planned:   {len(all_tasks)}")
+        print(f"Already ok skip: {skipped_count}")
+        print(f"Remaining calls: {len(remaining_tasks)}")
+        print("Prompt SHA-256 hashes:")
+        for cond, digest in prompt_hashes.items():
+            print(f"  {cond}: {digest}")
+        if remaining_tasks:
+            sample = remaining_tasks[0]
+            print(
+                "Sample first request: "
+                f"condition={sample['condition']}, rep={sample['replication_idx']}, "
+                f"order={sample['presentation_order_idx']}, image_id={sample['row']['image_id']}, "
+                f"filename={sample['row']['filename']}"
+            )
+        return {
+            "total_planned": len(all_tasks),
+            "skipped": skipped_count,
+            "remaining": len(remaining_tasks),
+            "executed": 0,
+        }
+
+    caller = client_fn or PROVIDER_CLIENTS[args.provider]
+    run_batch_id = str(uuid.uuid4())
+    args.out.parent.mkdir(parents=True, exist_ok=True)
+
+    executed = 0
+    with args.out.open("a", encoding="utf-8") as out_handle:
+        for idx, task in enumerate(
+            tqdm(remaining_tasks, desc=f"{args.provider}:{args.model}", unit="call")
+        ):
+            condition = task["condition"]
+            row = task["row"]
+            image_path = args.images_dir / row["filename"]
+            schema_cls = CONDITION_SCHEMAS[condition]
+            user_prompt = CONDITION_PROMPTS[condition]
+
+            result = caller(
+                model_id=args.model,
+                system_prompt=SYSTEM_PROMPT,
+                user_prompt=user_prompt,
+                image_path=image_path,
+                schema_cls=schema_cls,
+                temperature=args.temp,
+                top_p=args.top_p,
+            )
+
+            status = result["status"]
+            error_message = result.get("error_message")
+            raw_text = result.get("raw_text")
+            parsed_output: dict[str, Any] | None = None
+
+            if status == "ok":
+                if not raw_text:
+                    status = "schema_error"
+                    error_message = "Empty response text from model"
+                else:
+                    try:
+                        validated = schema_cls.model_validate_json(raw_text)
+                        parsed_output = validated.model_dump()
+                    except (ValidationError, ValueError) as exc:
+                        status = "schema_error"
+                        error_message = f"{type(exc).__name__}: {exc}"
+
+            now_utc = datetime.now(timezone.utc)
+            record = {
+                "run_batch_id": run_batch_id,
+                "researcher_name": args.researcher,
+                "timestamp_utc": now_utc.isoformat(),
+                "calendar_date": now_utc.date().isoformat(),
+                "provider": args.provider,
+                "model_id": args.model,
+                "model_version_returned": result.get("model_version_returned"),
+                "condition": condition,
+                "prompt_sha256": prompt_hashes[condition],
+                "replication_idx": task["replication_idx"],
+                "presentation_order_idx": task["presentation_order_idx"],
+                "random_seed": args.seed,
+                "temperature": args.temp,
+                "top_p": args.top_p,
+                "image_id": row["image_id"],
+                "filename": row["filename"],
+                "stratum": row["stratum"],
+                "is_ambiguous": row["is_ambiguous"],
+                "oasis_valence_mean": row["oasis_valence_mean"],
+                "oasis_valence_sd": row["oasis_valence_sd"],
+                "oasis_arousal_mean": row["oasis_arousal_mean"],
+                "oasis_arousal_sd": row["oasis_arousal_sd"],
+                "status": status,
+                "error_message": error_message,
+                "raw_response_text": raw_text,
+                "parsed_output": parsed_output,
+                "latency_ms": result.get("latency_ms"),
+                "prompt_tokens": result.get("prompt_tokens"),
+                "completion_tokens": result.get("completion_tokens"),
+                "schema_fallback_used": result.get("schema_fallback_used", False),
+            }
+
+            out_handle.write(json.dumps(record, ensure_ascii=False) + "\n")
+            out_handle.flush()
+            executed += 1
+
+            if args.sleep > 0 and idx < len(remaining_tasks) - 1:
+                time.sleep(args.sleep)
+
+    return {
+        "total_planned": len(all_tasks),
+        "skipped": skipped_count,
+        "remaining": len(remaining_tasks),
+        "executed": executed,
+    }
+
+
+def main(argv: list[str] | None = None) -> None:
+    load_dotenv()
+    args = parse_args(argv)
+    summary = run_collection(args)
+    if not args.dry_run:
+        print(
+            f"Collection finished: executed={summary['executed']}, "
+            f"skipped={summary['skipped']}, total_planned={summary['total_planned']}"
+        )
+
+
+if __name__ == "__main__":
+    main()

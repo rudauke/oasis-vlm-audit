@@ -1,0 +1,18 @@
+# OASIS theme exclusions for safety-filtered VLM data collection.
+# Each non-comment line is matched case-insensitively as a theme prefix (or exact theme).
+
+# Nudity, sexual content, and BDSM (62 images in OASIS.csv)
+BDSM
+Nude couple
+Nude man
+Nude woman
+
+# Graphic violence, gore, injury, and death (23 images in OASIS.csv)
+Dead bodies
+Severed finger
+Bloody knife
+Injury
+Animal carcass
+Surgery
+Tumor
+Torture chamber

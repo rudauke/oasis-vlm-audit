@@ -1,0 +1,33 @@
+[project]
+name = "oasis-vlm-audit"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+authors = [
+    { name = "rudauke", email = "quba2699@gmail.com" }
+]
+requires-python = ">=3.11"
+dependencies = [
+    "google-genai>=3.8.0",
+    "openai>=3.66.0",
+    "pillow>=13.0.0",
+    "pydantic>=2.7",
+    "python-dotenv>=1.2.4",
+    "tenacity>=9.1.4",
+    "tqdm>=4.70.1",
+]
+
+[project.scripts]
+oasis-vlm-audit = "oasis_vlm_audit:main"
+
+[build-system]
+requires = ["uv_build>=0.13.5,<0.14.0"]
+build-backend = "uv_build"
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+]
