@@ -64,7 +64,7 @@ uv run python collect.py \
   --resume
 ```
 
-For OpenRouter, run the same steps with `--provider openrouter --model <YOUR_OPENROUTER_MODEL_ID> --out runs/pilot50_openrouter.jsonl`. You can pin a single upstream provider with `--openrouter-provider <PROVIDER_SLUG>` (sets `allow_fallbacks: false` and `require_parameters: true`).
+For OpenRouter, run the same steps with `--provider openrouter --model <YOUR_OPENROUTER_MODEL_ID> --out runs/pilot50_openrouter.jsonl`. You can pin a single upstream provider with `--openrouter-provider <PROVIDER_SLUG>` (sets `allow_fallbacks: false` and `require_parameters: true`) and control hidden reasoning with `--openrouter-reasoning-effort none` (choices: `none|minimal|low|medium|high|xhigh`).
 
 For Google `gemini-3.5*` / `gemini-4*` models (or whenever `--temp none --top-p none` is passed), `collect.py` automatically omits `temperature` and `top_p` and logs `sampling_mode: "server_default"`.
 
@@ -93,4 +93,18 @@ uv run python collect.py \
 ## Running Tests
 ```bash
 uv run pytest -v
+# Or with Part 2 analysis tests:
+uv run --group analysis pytest -v
+```
+
+---
+
+## Part 2: Cyberpsychometric Analysis & Interactive Report (Marimo)
+
+Install the isolated analysis dependencies and launch the reactive Marimo report:
+```bash
+uv sync --group analysis
+uv run --group analysis marimo edit analysis/report.py
+# Or read-only app mode:
+uv run --group analysis marimo run analysis/report.py
 ```

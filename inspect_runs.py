@@ -41,6 +41,7 @@ METADATA_COLUMNS = [
     "top_p",
     "openrouter_provider_requested",
     "openrouter_provider_returned",
+    "reasoning_effort_requested",
     "image_id",
     "filename",
     "stratum",
@@ -149,6 +150,7 @@ def summarize_records(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
             int(r.get("prompt_tokens") or 0) + int(r.get("completion_tokens") or 0)
             for r in items
         )
+        total_thinking_tokens = sum(int(r.get("thinking_tokens") or 0) for r in items)
         ord_err = sum(1 for r in ok_items if check_json_key_order(r) is False)
         latencies = [float(r["latency_ms"]) for r in items if r.get("latency_ms") is not None]
         mean_latency = sum(latencies) / len(latencies) if latencies else 0.0
@@ -174,6 +176,7 @@ def summarize_records(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 "aro_min": min(aro_scores) if aro_scores else None,
                 "aro_max": max(aro_scores) if aro_scores else None,
                 "total_tokens": total_tokens,
+                "total_thinking_tokens": total_thinking_tokens,
                 "ord_err": ord_err,
                 "mean_latency_ms": round(mean_latency, 1),
             }
@@ -203,6 +206,7 @@ def format_summary_table(summaries: list[dict[str, Any]]) -> str:
         "val_range",
         "aro_range",
         "tokens",
+        "think_tok",
         "ord_err",
         "mean_ms",
     ]
@@ -230,6 +234,7 @@ def format_summary_table(summaries: list[dict[str, Any]]) -> str:
                 val_range,
                 aro_range,
                 str(s["total_tokens"]),
+                str(s["total_thinking_tokens"]),
                 str(s["ord_err"]),
                 f"{s['mean_latency_ms']:.1f}",
             ]

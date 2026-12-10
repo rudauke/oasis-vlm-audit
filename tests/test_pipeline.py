@@ -1327,3 +1327,192 @@ def test_inspect_runs_json_key_order_audit(
         exported = list(csv.DictReader(handle))
     assert [r["order_ok"] for r in exported] == ["True", "False", ""]
     assert [r["thinking_tokens"] for r in exported] == ["42", "0", ""]
+
+
+def test_openrouter_reasoning_effort_control(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    img_path = tmp_path / "sample.jpg"
+    _write_dummy_jpeg(img_path)
+
+    captured_calls: list[dict] = []
+
+    def fake_create(**kwargs):
+        captured_calls.append(kwargs)
+        return SimpleNamespace(
+            model="qwen/qwen-vl-mock",
+            provider="alibaba",
+            usage=SimpleNamespace(
+                prompt_tokens=10,
+                completion_tokens=20,
+                completion_tokens_details=SimpleNamespace(reasoning_tokens=0),
+            ),
+            choices=[
+                SimpleNamespace(
+                    finish_reason="stop",
+                    message=SimpleNamespace(
+                        content=json.dumps(
+                            {
+                                "valence_insufficient": False,
+                                "valence": 6,
+                                "arousal_insufficient": False,
+                                "arousal": 3,
+                                "visual_cue": "Quiet forest.",
+                            }
+                        ),
+                        refusal=None,
+                    ),
+                )
+            ],
+        )
+
+    monkeypatch.setattr(
+        clients.openai,
+        "OpenAI",
+        lambda **kwargs: SimpleNamespace(
+            chat=SimpleNamespace(completions=SimpleNamespace(create=fake_create))
+        ),
+    )
+
+    clients.call_openrouter(
+        model_id="qwen/qwen-vl-mock",
+        system_prompt=prompts.SYSTEM_PROMPT,
+        user_prompt=prompts.W0_USER_PROMPT,
+        image_path=img_path,
+        schema_cls=prompts.W0Output,
+        temperature=0.3,
+        top_p=0.95,
+        provider_order=["alibaba"],
+        reasoning_effort="none",
+        api_key="test-key",
+    )
+    assert captured_calls[0]["extra_body"] == {
+        "provider": {
+            "order": ["alibaba"],
+            "allow_fallbacks": False,
+            "require_parameters": True,
+        },
+        "reasoning": {"effort": "none"},
+    }
+
+    # End-to-end collect.py -> JSONL -> inspect_runs.py CSV & think_tok summary
+    oasis_csv, images_dir = _create_synthetic_oasis(tmp_path, count=100)
+    manifests_dir = tmp_path / "manifests"
+    sample_oasis.main(
+        [
+            "--mode",
+            "pilot50",
+            "--oasis-csv",
+            str(oasis_csv),
+            "--images-dir",
+            str(images_dir),
+            "--out-dir",
+            str(manifests_dir),
+        ]
+    )
+    manifest_path = manifests_dir / "manifest_pilot50.csv"
+    out_jsonl = tmp_path / "runs" / "or_reasoning.jsonl"
+
+    dry_args = collect.parse_args(
+        [
+            "--provider",
+            "openrouter",
+            "--model",
+            "qwen/qwen-vl-mock",
+            "--manifest",
+            str(manifest_path),
+            "--images-dir",
+            str(images_dir),
+            "--conditions",
+            "W0",
+            "--replications",
+            "1",
+            "--researcher",
+            "TestResearcher",
+            "--out",
+            str(out_jsonl),
+            "--openrouter-provider",
+            "alibaba",
+            "--openrouter-reasoning-effort",
+            "none",
+            "--limit",
+            "1",
+            "--sleep",
+            "0",
+            "--dry-run",
+        ]
+    )
+    collect.run_collection(dry_args)
+    dry_out = capsys.readouterr().out
+    assert "Reasoning eff:   none" in dry_out
+
+    or_calls: list[dict] = []
+
+    def mock_openrouter(**kwargs):
+        or_calls.append(kwargs)
+        return {
+            "raw_text": json.dumps(
+                {
+                    "valence_insufficient": False,
+                    "valence": 6,
+                    "arousal_insufficient": False,
+                    "arousal": 3,
+                    "visual_cue": "Quiet forest.",
+                }
+            ),
+            "model_version_returned": "qwen/qwen-vl-mock",
+            "prompt_tokens": 12,
+            "completion_tokens": 18,
+            "thinking_tokens": 55,
+            "latency_ms": 20.0,
+            "status": "ok",
+            "error_message": None,
+            "schema_fallback_used": False,
+            "openrouter_provider_returned": "alibaba",
+        }
+
+    monkeypatch.setitem(collect.PROVIDER_CLIENTS, "openrouter", mock_openrouter)
+    run_args = collect.parse_args(
+        [
+            "--provider",
+            "openrouter",
+            "--model",
+            "qwen/qwen-vl-mock",
+            "--manifest",
+            str(manifest_path),
+            "--images-dir",
+            str(images_dir),
+            "--conditions",
+            "W0",
+            "--replications",
+            "1",
+            "--researcher",
+            "TestResearcher",
+            "--out",
+            str(out_jsonl),
+            "--openrouter-provider",
+            "alibaba",
+            "--openrouter-reasoning-effort",
+            "none",
+            "--limit",
+            "1",
+            "--sleep",
+            "0",
+        ]
+    )
+    collect.run_collection(run_args)
+    assert or_calls[0]["reasoning_effort"] == "none"
+
+    rec = json.loads(out_jsonl.read_text(encoding="utf-8").strip())
+    assert rec["reasoning_effort_requested"] == "none"
+
+    export_csv = tmp_path / "runs" / "combined_clean.csv"
+    inspect_runs.main(["--runs-dir", str(tmp_path / "runs"), "--export-csv", str(export_csv)])
+    summary_out = capsys.readouterr().out
+    assert "think_tok" in summary_out
+    assert "55" in summary_out
+
+    with export_csv.open("r", encoding="utf-8", newline="") as handle:
+        exported_rows = list(csv.DictReader(handle))
+    assert len(exported_rows) == 1
+    assert exported_rows[0]["reasoning_effort_requested"] == "none"

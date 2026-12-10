@@ -241,13 +241,17 @@ def _is_unsupported_json_schema_error(exc: openai.BadRequestError) -> bool:
 
 def build_openrouter_provider_body(
     provider_order: list[str] | None = None,
+    reasoning_effort: str | None = None,
 ) -> dict[str, Any]:
-    """Build OpenRouter provider routing payload for extra_body."""
+    """Build OpenRouter provider routing & optional reasoning payload for extra_body."""
     provider_cfg: dict[str, Any] = {"require_parameters": True}
     if provider_order:
         provider_cfg["order"] = list(provider_order)
         provider_cfg["allow_fallbacks"] = False
-    return {"provider": provider_cfg}
+    body: dict[str, Any] = {"provider": provider_cfg}
+    if reasoning_effort is not None:
+        body["reasoning"] = {"effort": reasoning_effort}
+    return body
 
 
 @retry(
@@ -299,6 +303,7 @@ def call_openrouter(
     temperature: float | None = None,
     top_p: float | None = None,
     provider_order: list[str] | None = None,
+    reasoning_effort: str | None = None,
     api_key: str | None = None,
 ) -> dict[str, Any]:
     """Stateless OpenRouter call using the OpenAI-compatible client."""
@@ -327,7 +332,10 @@ def call_openrouter(
             "schema": build_strict_json_schema(schema_cls),
         },
     }
-    extra_body = build_openrouter_provider_body(provider_order)
+    extra_body = build_openrouter_provider_body(
+        provider_order,
+        reasoning_effort=reasoning_effort,
+    )
 
     fallback_used = False
     start = time.perf_counter()

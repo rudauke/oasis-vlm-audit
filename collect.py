@@ -214,6 +214,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=None,
         help="Optional comma-separated OpenRouter provider slugs to pin (e.g., 'alibaba').",
     )
+    parser.add_argument(
+        "--openrouter-reasoning-effort",
+        choices=["none", "minimal", "low", "medium", "high", "xhigh"],
+        default=None,
+        help="Optional OpenRouter reasoning effort level (e.g., 'none' to disable hidden reasoning).",
+    )
     parser.add_argument("--seed", type=int, default=42, help="Random seed for order shuffling (default: 42).")
     parser.add_argument(
         "--limit",
@@ -314,6 +320,11 @@ def run_collection(
     openrouter_provider_requested = (
         ",".join(openrouter_provider_order) if openrouter_provider_order else None
     )
+    reasoning_effort_requested = (
+        getattr(args, "openrouter_reasoning_effort", None)
+        if args.provider == "openrouter"
+        else None
+    )
 
     if sampling_notice:
         print(sampling_notice)
@@ -361,6 +372,8 @@ def run_collection(
         )
         if args.provider == "openrouter":
             print(f"OpenRouter pin:  {openrouter_provider_requested or 'auto (require_parameters=True)'}")
+            if reasoning_effort_requested is not None:
+                print(f"Reasoning eff:   {reasoning_effort_requested}")
         print(f"Output JSONL:    {args.out} (resume={args.resume})")
         print(f"Total planned:   {len(all_tasks)}")
         print(f"Already ok skip: {skipped_count}")
@@ -409,6 +422,8 @@ def run_collection(
             }
             if args.provider == "openrouter":
                 call_kwargs["provider_order"] = openrouter_provider_order
+                if reasoning_effort_requested is not None:
+                    call_kwargs["reasoning_effort"] = reasoning_effort_requested
 
             result = caller(**call_kwargs)
 
@@ -448,6 +463,7 @@ def run_collection(
                 "top_p": effective_top_p,
                 "openrouter_provider_requested": openrouter_provider_requested,
                 "openrouter_provider_returned": result.get("openrouter_provider_returned"),
+                "reasoning_effort_requested": reasoning_effort_requested,
                 "image_id": row["image_id"],
                 "filename": row["filename"],
                 "stratum": row["stratum"],
