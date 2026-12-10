@@ -236,7 +236,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--resume",
         action="store_true",
-        help="Skip (model_id, condition, replication_idx, image_id) already logged with status=='ok'.",
+        help="Skip (model_id, condition, prompt_sha256, replication_idx, image_id) already logged with status=='ok'.",
     )
     parser.add_argument(
         "--dry-run",

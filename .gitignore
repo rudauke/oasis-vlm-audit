@@ -9,9 +9,17 @@ wheels/
 # Virtual environments
 .venv
 
-# Secrets, datasets, and run logs
+# OS files
+.DS_Store
+
+# Secrets, datasets, manifests, run logs, and generated reports
 .env
-data/
+data
 OASIS_database_2016/
+manifests/
 runs/
 reports/
+
+# Internal planning & agent configuration
+SPEC.md
+AGENTS.md

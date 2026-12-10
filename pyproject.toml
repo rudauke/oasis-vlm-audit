@@ -1,7 +1,7 @@
 [project]
 name = "oasis-vlm-audit"
 version = "0.1.0"
-description = "Add your description here"
+description = "Stateless VLM affective rating collection and cyberpsychometric audit pipeline for the OASIS image dataset."
 readme = "README.md"
 authors = [
     { name = "rudauke", email = "quba2699@gmail.com" }

@@ -9,6 +9,7 @@ app = marimo.App(width="wide")
 @app.cell
 def _():
     import io
+    import sys
     from pathlib import Path
 
     import marimo as mo
@@ -16,6 +17,13 @@ def _():
     import numpy as np
     import pandas as pd
     import seaborn as sns
+
+    _nb_dir = mo.notebook_dir()
+    project_root = _nb_dir.parent if _nb_dir is not None else Path.cwd()
+    if not (project_root / "analysis").is_dir() and (Path.cwd() / "analysis").is_dir():
+        project_root = Path.cwd()
+    if str(project_root) not in sys.path:
+        sys.path.insert(0, str(project_root))
 
     from analysis.metrics import (
         compute_abstention_by_stratum,
@@ -33,7 +41,6 @@ def _():
 
     sns.set_theme(style="whitegrid", context="notebook")
     return (
-        Path,
         compute_abstention_by_stratum,
         compute_audit_summary,
         compute_cross_model_agreement,
@@ -50,13 +57,14 @@ def _():
         np,
         pd,
         plt,
+        project_root,
         sns,
     )
 
 
 @app.cell
-def _(Path, mo):
-    runs_dir = Path("runs")
+def _(mo, project_root):
+    runs_dir = project_root / "runs"
     all_jsonl = sorted(p.name for p in runs_dir.glob("*.jsonl")) if runs_dir.is_dir() else []
     non_smoke = [name for name in all_jsonl if not name.startswith("smoke_")]
     default_files = non_smoke if non_smoke else all_jsonl
@@ -173,12 +181,12 @@ def _(
 
 
 @app.cell
-def _(Path, export_figs_btn, io, mo, plt):
+def _(export_figs_btn, io, mo, plt, project_root):
     def render_and_maybe_save(fig, filename: str):
         buf = io.BytesIO()
         fig.savefig(buf, format="png", dpi=150, bbox_inches="tight")
         if export_figs_btn.value:
-            fig_dir = Path("reports/figures")
+            fig_dir = project_root / "reports/figures"
             fig_dir.mkdir(parents=True, exist_ok=True)
             fig.savefig(fig_dir / filename, dpi=300, bbox_inches="tight")
         plt.close(fig)
@@ -494,20 +502,20 @@ def _(compute_outliers, df_clean, mo, pd, plt, render_and_maybe_save, sns):
 
 @app.cell
 def _(
-    Path,
     audit_df,
     cross_dec,
     cross_model_df,
     drift_df,
     export_tables_btn,
     mo,
+    project_root,
     reliability_df,
     validity_df,
     w0_w1_df,
     within_dec,
 ):
     if export_tables_btn.value:
-        tables_dir = Path("reports/tables")
+        tables_dir = project_root / "reports/tables"
         tables_dir.mkdir(parents=True, exist_ok=True)
         exports = {
             "audit_summary": audit_df,
